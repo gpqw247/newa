@@ -514,6 +514,7 @@ async def fetch_products(domain, proxy_str=None, max_price=15.0, force=False):
 
         all_products = []
         fetch_headers = {"User-Agent": _random_ua()}
+        _blocks_seen = []  # (status, url, body_snippet) for every non-200 hit
 
         async with _client_ctx as client:
             for page in range(1, 4):
@@ -521,6 +522,9 @@ async def fetch_products(domain, proxy_str=None, max_price=15.0, force=False):
                 try:
                     resp = await client.get(url, headers=fetch_headers)
                     if resp.status_code != 200:
+                        snippet = " ".join(resp.text[:300].split())
+                        _blocks_seen.append((resp.status_code, url, snippet))
+                        print(f"   [ProductPicker:BLOCKED?] status={resp.status_code} url={url} body={snippet}")
                         if page == 1:
                             break
                         continue
@@ -565,10 +569,28 @@ async def fetch_products(domain, proxy_str=None, max_price=15.0, force=False):
                             if products:
                                 all_products.extend(products)
                                 break
+                        else:
+                            snippet = " ".join(resp.text[:300].split())
+                            _blocks_seen.append((resp.status_code, fb_url, snippet))
+                            print(f"   [ProductPicker:BLOCKED?] status={resp.status_code} url={fb_url} body={snippet}")
                     except Exception:
                         continue
 
         if not all_products:
+            if _blocks_seen:
+                worst_status = max(s for s, _, _ in _blocks_seen)
+                combined_body = " ".join(b.lower() for _, _, b in _blocks_seen)
+                challenge_markers = (
+                    "captcha", "cf-chl", "just a moment", "attention required",
+                    "verify you are human", "cloudflare", "access denied",
+                )
+                if any(m in combined_body for m in challenge_markers):
+                    return False, f"<b>Blocked (challenge/captcha, status {worst_status})</b>"
+                if worst_status == 429:
+                    return False, "<b>Rate limited (429) fetching products</b>"
+                if worst_status == 403:
+                    return False, "<b>Forbidden (403) fetching products</b>"
+                return False, f"<b>No Products! (saw status {worst_status})</b>"
             return False, "<b>No Products!</b>"
 
         _product_cache[cache_key] = (time.time(), all_products)
@@ -993,6 +1015,14 @@ async def process_card(cc, mes, ano, cvv, site_url, variant_id=None, proxy_str=N
                 if seller_proposal is None:
                     return False, "Seller proposal is null", gateway, total_price, currency
                 
+                # Shopify can return a captcha challenge right here on the
+                # Proposal step (sellerProposal.captcha). The old code never
+                # read this field, so a captcha was silently ignored and the
+                # check fell through to an unrelated error further down.
+                captcha_data = seller_proposal.get('captcha') or {}
+                if captcha_data.get('__typename') == 'Captcha':
+                    return False, "CAPTCHA_REQUIRED", gateway, total_price, currency
+                
                 delivery_data = seller_proposal.get('delivery')
                 running_total_data = seller_proposal.get('runningTotal')
                 
@@ -1088,16 +1118,39 @@ async def process_card(cc, mes, ano, cvv, site_url, variant_id=None, proxy_str=N
             payment_data = seller_proposal.get('payment') or {}
             if payment_data and payment_data.get('__typename') == 'FilledPaymentTerms':
                 payment_methods = payment_data.get('availablePaymentLines') or []
+                # Shopify sometimes lists a provider first whose name /
+                # extensibilityDisplayName haven't been populated yet (still
+                # being computed server-side). Grabbing that first match and
+                # breaking immediately produced Gateway "UNKNOWN" / Price
+                # "0.00" even though a real provider (e.g. "Shopify Payments")
+                # was further down the list. Prefer any entry with a real
+                # name; only fall back to an identifier-only entry if nothing
+                # better is found.
+                fallback_identifier = None
+                fallback_display = None
                 for method in payment_methods:
                     payment_method = method.get('paymentMethod', {})
-                    if payment_method.get('name') or payment_method.get('paymentMethodIdentifier'):
-                        payment_identifier = payment_method.get('paymentMethodIdentifier')
-                        displayName = payment_method.get('extensibilityDisplayName') or payment_method.get('name', 'Unknown')
-                        
-                        gateway = payment_method.get('extensibilityDisplayName') or payment_method.get('name', 'UNKNOWN')
-                        total_price = f"{round(float(running_total) + shipping_amount + tax_amount, 2):.2f}"
+                    pm_name = payment_method.get('extensibilityDisplayName') or payment_method.get('name')
+                    pm_identifier = payment_method.get('paymentMethodIdentifier')
 
+                    if pm_name and pm_identifier:
+                        payment_identifier = pm_identifier
+                        displayName = pm_name
+                        gateway = pm_name
+                        total_price = f"{round(float(running_total) + shipping_amount + tax_amount, 2):.2f}"
                         break
+
+                    if pm_identifier and fallback_identifier is None:
+                        fallback_identifier = pm_identifier
+                        fallback_display = pm_name
+                else:
+                    # No entry had both a name and an identifier — use the
+                    # best identifier-only fallback we saw, if any.
+                    if fallback_identifier:
+                        payment_identifier = fallback_identifier
+                        displayName = fallback_display or 'Unknown'
+                        gateway = fallback_display or 'UNKNOWN'
+                        total_price = f"{round(float(running_total) + shipping_amount + tax_amount, 2):.2f}"
             
             if not payment_identifier:
                 return False, "No valid payment method found", gateway, total_price, currency
